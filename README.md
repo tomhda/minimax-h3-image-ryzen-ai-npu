@@ -1,6 +1,6 @@
 # MiniMax-H3-Image on the AMD Ryzen AI NPU
 
-AMD Ryzen AI NPU (XDNA 2) port of the [MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) six-step text-to-image model. It generates 1024×1024 images by default, and portrait or landscape sizes up to the same pixel count, such as 768×1344 and 1344×768.
+AMD Ryzen AI NPU (XDNA 2) port of the [MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) six-step text-to-image model. The default is 1024×1024. Generate up to 4,194,304 pixels directly, including 2048×2048, 1536×2688 and 2688×1536. You can also [render a larger canvas for a smaller PNG](#image-size) or [start from a source image](#image-to-image).
 
 This repository holds the setup, generation and conversion scripts. `setup.ps1` downloads the NPU model files from [Tomoali/MiniMax-H3-Image-ryzen-ai-npu](https://huggingface.co/Tomoali/MiniMax-H3-Image-ryzen-ai-npu).
 
@@ -15,8 +15,9 @@ The AI-generated samples show `cafe-board`, `neon-open`, `station-board` and `bi
 | Stage | Runs on | Precision and shape |
 |---|---|---|
 | Qwen3-VL-32B text encoder and token refiner | CPU | The first 50 text layers stream bf16 weights and compute in fp32. Up to 256 tokenizer tokens |
-| Diffusion transformer | NPU and CPU | 50 layers × six steps. Four int4/bf16 projections and DynamicDispatch attention on the NPU. The CPU handles modulation, normalization outside attention, activation, residuals and the schedule |
-| ViT decoder | NPU and CPU | 24 layers on overlapping 256×256 tiles, 25 at 1024×1024. The four int4/bf16 projections run on the NPU and attention runs on the CPU. `-Vae cpu` uses the Diffusers fp32 decoder |
+| Diffusion transformer | NPU and CPU | 50 layers × six steps. Four int4/bf16 projections and DynamicDispatch attention on the NPU. The CPU handles modulation, activation, residuals, the schedule and normalization, including Q/K normalization on larger canvases |
+| Optional source image | CPU | The original fp32 VAE encoder maps the image to a normalized latent |
+| ViT decoder | NPU and CPU | 24 layers on overlapping 256×256 tiles, 25 at 1024×1024 and 121 at 2048×2048. The four int4/bf16 projections run on the NPU and attention runs on the CPU. `-Vae cpu` uses the Diffusers fp32 decoder |
 
 [How it works](docs/how-it-works.md) describes the graph splits, memory use and process lifetime.
 
@@ -27,9 +28,9 @@ The AI-generated samples show `cafe-board`, `neon-open`, `station-board` and `bi
 | Processor | AMD Ryzen AI 7 PRO 350, 8 cores and 16 logical processors |
 | Memory | 32 GB |
 | OS | Windows 11 Home, build 26300 |
-| NPU driver | 32.0.203.329 |
+| NPU driver | 32.0.20102.4480 for the new modes, 32.0.203.329 for the earlier measurements |
 | Ryzen AI Software | 1.8.0 |
-| NPU power mode | Turbo |
+| NPU power mode | Default for the new modes, Turbo for the earlier measurements |
 | Power source | AC |
 
 ## Install
@@ -65,11 +66,12 @@ pwsh -NoProfile -File .\setup.ps1 -MiniMaxPath <image-model-folder> -TextEncoder
 
 ### Disk
 
-| | 1024² |
+| Component | Size |
 |---|---:|
 | MiniMax files downloaded by default | 56.04 GB |
 | NPU parts (Hugging Face) | 21.81 GB |
 | Two conda environments | 9.17 GB |
+| Local attention cache, created on first use above 1,048,576 pixels | 0.054 GB |
 
 ## First image
 
@@ -87,10 +89,15 @@ pwsh -NoProfile -File .\gen.ps1 -Items .\examples\one.json -Out .\outputs\first
 ]
 ```
 
-The image is written to `<Out>\<id>_s<seed>.png`. Final decoder latents and text embeddings are saved in `latents/` and `text/`. The output folder gets `gen_summary.json`, `text_log.json`, `dit_log.json` and `vae_log.json`. Each item in the list runs through all three stages.
+The image is written to `<Out>\<id>_s<seed>.png`. Final decoder latents and text embeddings are saved in `latents/` and `text/`. The output folder gets `gen_summary.json`, `text_log.json`, `dit_log.json` and `vae_log.json`. With a source image, `encode_log.json` records the additional encoding stage. The summary lists the generation canvas and PNG dimensions for each item.
 
 | Option | Values |
 |---|---|
+| `-Fast` | Use direct bf16 buffers, skip empty projection tiles, read the next layer ahead and skip unused video frames when encoding a still image. Off by default |
+| `-Quality2K` | Generate at about 4 MP and downsample to the requested PNG size |
+| `-TextCache` | Directory for reusable prompt embeddings. Off by default |
+| `-InitImage` | One input image for all items in this invocation |
+| `-Strength` | Noise level for `-InitImage`, greater than 0 and at most 1. Default 0.75 |
 | `-Vae` | `npu` (default) or `cpu` |
 | `-Affinity` | `auto` (default) selects the highest EfficiencyClass. `off` uses the inherited affinity |
 | `-DitRestart` | `3` (default), `1` or `off`. Number of denoising steps per worker |
@@ -123,14 +130,35 @@ pwsh -NoProfile -File .\gen.ps1 -Items .\examples\repro_1024.json -Out .\outputs
 ```
 
 - Both values are multiples of 32 and at least 256.
-- `width` × `height` is between 589,824 and 1,048,576, the pixel counts of 576×1024 and 1024×1024.
+- `width` × `height` is between 589,824 and 4,194,304, the pixel counts of 576×1024 and 2048×2048.
 - An item with only one of the two values, or with a size outside these limits, ends the run with exit code `2` before any image is generated.
+
+For a native **2048×2048** image, run the 2K example. For a **1024×1024** PNG from a 2048×2048 generation, use `-Quality2K` with the original example.
+
+```powershell
+pwsh -NoProfile -File .\gen.ps1 -Items .\examples\cafe-2k.json -Out .\outputs\large -Fast -TextCache .\cache\text
+pwsh -NoProfile -File .\gen.ps1 -Items .\examples\one.json -Out .\outputs\small -Fast -Quality2K -TextCache .\cache\text
+```
+
+[MiniMax's server](https://github.com/MiniMax-AI/MiniMax-H3-Image#request-parameters) uses a minimum generation area of 4,194,304 pixels by default. The local `-Quality2K` option follows that approach within the NPU's 4,096 image tokens. It rounds the canvas to multiples of 32 and uses Lanczos to return to the requested dimensions. For example, 1344×768 uses a 2720×1536 canvas. The saved latent keeps the larger dimensions. A direct 1024×1024 run keeps the original 1,024 image tokens.
+
+The first canvas above 1,048,576 pixels compiles one shared attention graph locally with Ryzen AI Software 1.8.0. It reuses the installed parts. [Sampled attention comparisons](docs/how-it-works.md#checking-the-shared-graph) include the measured difference from fp32. Allow 500 MB above any configured free-disk floor during compilation. To rebuild it, remove `cache\attention-4352-v1` while the generator is idle.
+
+`-TextCache` saves one file per prompt and encoder configuration. A hit skips the 50 text layers, even if the seed or image size changes. The token refiner still runs. Keep the directory private and clear it if you replace local weights in place.
+
+| Direct 1024×1024 | Native 2048×2048 |
+|---|---|
+| ![Café chalkboard beside a window](docs/images/cafe-1024.jpg) | ![Café chalkboard with outdoor tables and a cup behind it](docs/images/cafe-2048.jpg) |
+
+Both images use `cafe-board` and seed 1234. The larger grid changes the noise field and composition. The previews are 1024 pixels wide.
+
+### Earlier rectangular examples
 
 ![Two AI-generated images: a portrait cafe board and a landscape birthday card](docs/images/sizes.jpg)
 
 The AI-generated samples show `cafe-board` at 768×1344 and `birthday-card` at 1344×768, both with seed 1234.
 
-All sizes use the same model files. The transformer processes its fixed 1,280-row frame at every size, so a smaller image takes about as long as 1024×1024.
+These examples use the original 1,280-row attention frame. With the default options, a smaller image in this range takes about as long as 1024×1024.
 
 Measured on the verified machine with seed 1234 and the default options, one execution per row. The comparison columns use the same definitions as [Differences from the official pipeline](#differences-from-the-official-pipeline).
 
@@ -146,7 +174,52 @@ Measured on the verified machine with seed 1234 and the default options, one exe
 - 256×256 ran to completion and produced no recognizable picture. Sizes below 576×1024 pixels are rejected.
 - 4096×256 took 347 s. The sign appears twice across the strip.
 
+## Image-to-image
+
+After running [First image](#first-image), try a watercolor variation of the same café board.
+
+```powershell
+pwsh -NoProfile -File .\gen.ps1 -Items .\examples\cafe-watercolor.json -Out .\outputs\watercolor -InitImage .\outputs\first\cafe-board_s1234.png -Strength 0.90 -Fast
+```
+
+| Source image | Strength 0.90, four denoising steps |
+|---|---|
+| ![Café chalkboard in morning light](docs/images/cafe-1024.jpg) | ![A painterly variation with pink flowers and a teal chalkboard](docs/images/cafe-watercolor.jpg) |
+
+This experimental mode center-crops the source to fit the generation canvas and adds seeded noise to its latent. Lower strengths preserve more of the source. The generator picks the closest available noise level and runs the remaining steps. The summary records the selected `start_sigma` and `steps`.
+
+| Noise level (rounded) | 0.232 | 0.533 | 0.750 | 0.888 | 0.968 | 1.000 |
+|---|---:|---:|---:|---:|---:|---:|
+| Denoising steps | 1 | 2 | 3 | 4 | 5 | 6 |
+
+Choose an output path different from the source. At 1.0 the run starts from pure noise. There is no mask or separate reference-image conditioning. A prompt can change any part of the picture, including lettering.
+
 ## Measured
+
+### Fast mode and 2K generation
+
+Ryzen AI 7 PRO 350, 32 GB, NPU driver 32.0.20102.4480, Default power mode, Ryzen AI Software 1.8.0. One run per row with `cafe-board`, seed 1234, 31 tokens, six steps and the NPU decoder. The 1024 pair ran fast first. The 768 pair ran default first. Both runs within each pair used the same text cache setting. Startup time varied.
+
+| Size | Mode | Text cache | Text stage | DiT | Decoder inference | End to end |
+|---|---|---|---:|---:|---:|---:|
+| 1024×1024 | Default | Off | 33.4 s | 309.4 s | 20.4 s | 369.4 s |
+| 1024×1024 | Fast | Off | 49.1 s | 262.7 s | 16.8 s | 334.1 s |
+| 768×768 | Default | Hit | 10.8 s | 289.2 s | 13.6 s | 319.4 s |
+| 768×768 | Fast | Hit | 18.9 s | 222.0 s | 11.9 s | 257.0 s |
+| 2048×2048 | Fast | Hit | 11.0 s | 540.2 s | 73.2 s | 629.0 s |
+
+End-to-end time covers text processing through PNG output, including process startup and handoff. Decoder inference excludes session setup and release. The 2K graph had already been compiled. A text cache hit skips the 50 text layers, so the 2K time represents a repeated prompt.
+
+- At 1024×1024, fast mode reduced end-to-end time by 9.5%. DiT session creation went from 100.1 to 74.8 s and DiT inference from 181.2 to 160.8 s. Each projection still needed five tiles.
+- At 768×768, fast mode reduced end-to-end time by 19.5%. It used three of the five projection tiles. [How it works](docs/how-it-works.md#fast-mode) explains the difference.
+- The 1024 pair produced byte-identical PNGs, text embeddings and final latents. The 768 pair had identical embeddings but different final latents (relative L2 of 0.176). PNG PSNR was 21.40 dB. Both images showed the requested lettering.
+- In a separate 768×768 check, the order was reversed and checksums were recorded. All 2,100 checksums matched across 300 layer calls. Both PNGs and final latents matched the first fast run exactly. Only the first default run differed. The cause is unknown. [Repeated runs can vary](#differences-from-the-official-pipeline).
+
+![NPU Compute utilization during six denoising steps at 1024 and 768 pixels](docs/images/fast-mode.png)
+
+[Japanese chart](docs/images/fast-mode-ja.png) · [Windows counter samples](docs/measurements/fast-mode.csv)
+
+### Earlier 1024×1024 measurements
 
 On the verified machine at 1024×1024 with the default options and a 5 GB free-memory floor.
 
@@ -223,8 +296,8 @@ The default destination is `rebuild\`. Use `-Out` to choose a different director
 | `tools/download_models.py`, `tools/make_manifest.py` | Pinned model downloads and SHA256 manifests |
 | `configs/example.json` | Revisions and local config layout |
 | `environments/` | Pinned packages for both environments |
-| `examples/` | One-image and six-image prompt lists |
-| `validation/` | Parts integrity and bit-level output comparisons |
+| `examples/` | Single prompts, 2K and image-to-image examples, and the six-image prompt list |
+| `validation/` | Parts integrity, generation tests and bit-level output comparisons |
 | `docs/how-it-works.md` | Technical notes |
 
 ## License

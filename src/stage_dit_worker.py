@@ -1,6 +1,8 @@
 """Run a consecutive range of denoising steps in one process."""
 import argparse
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 
 START = time.perf_counter()
@@ -8,7 +10,8 @@ START = time.perf_counter()
 import numpy as np
 import torch
 
-from common import DIT_LAYERS, Parts, add_times, clock, duration, load_config, read_json, save_json
+from common import (DIT_LAYERS, IMAGE_ROWS, PROJECTIONS, SHARED_ATTENTION, Parts, add_times, clock, duration,
+                    load_config, read_json, save_json)
 from dit_layer import Casts, Layer, LayerBuffers
 from model import Outer
 from npu_config import Npu
@@ -22,6 +25,21 @@ def wait_for(path):
         time.sleep(0.1)
 
 
+def read_ahead(parts, index, large):
+    """Warm the OS file cache only. All EP calls stay on the main thread."""
+    start = time.perf_counter()
+    paths = [parts.dit_matrix(index, name) / "replaced.onnx.data" for name in PROJECTIONS]
+    if not large:
+        paths.extend(parts.attention(index).glob("*.fconst"))
+    buffer = bytearray(2 * 1024**2)
+    for path in paths:
+        if path.is_file():
+            with path.open("rb", buffering=0) as stream:
+                while stream.readinto(buffer):
+                    pass
+    return time.perf_counter() - start
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
@@ -31,6 +49,7 @@ def main():
     parser.add_argument("--end-step", required=True, type=int)
     parser.add_argument("--threads", required=True, type=int)
     parser.add_argument("--previous", type=Path)
+    parser.add_argument("--fast", action="store_true")
     args = parser.parse_args()
     config = load_config(args.config)
     parts = Parts(config)
@@ -47,13 +66,17 @@ def main():
     start = clock()
     npu = Npu(config, args.threads)
     # Keep a diffusion DynamicDispatch session alive for the duration of this process.
-    anchor = npu.session(parts.attention(0) / "replaced.onnx", "attention")
+    large = item["image_rows"] > IMAGE_ROWS
+    anchor = npu.session((SHARED_ATTENTION if large else parts.attention(0)) / "replaced.onnx", "attention")
     anchor_time = duration(start)
     casts = None
     cast_time = {"wall_s": 0.0, "cpu_s": 0.0}
     rows = []
     steps = []
-    with torch.no_grad():
+    loader = ThreadPoolExecutor(max_workers=1) if args.fast else nullcontext()
+    pending = None
+    with torch.no_grad(), loader as pool:
+        buffers = LayerBuffers(outer.geometry, large=large)
         for step in range(args.first_step, args.end_step):
             if step == 5:
                 (args.item.parent / "vae.preload").touch()
@@ -61,13 +84,20 @@ def main():
             stamp = clock()
             hidden, mods = outer.begin(step)
             entry = duration(stamp)
-            buffers = LayerBuffers(outer.geometry)
             for index in range(DIT_LAYERS):
-                if casts is None:
+                if casts is None and not args.fast:
                     stamp = clock()
                     casts = Casts(npu, parts)
                     cast_time = duration(stamp)
-                layer = Layer(npu, casts, parts, index)
+                prefetch = {}
+                if pending is not None:
+                    start = time.perf_counter()
+                    elapsed = pending.result()
+                    prefetch = {"read_ahead_s": elapsed, "read_wait_s": time.perf_counter() - start}
+                    pending = None
+                layer = Layer(npu, casts, parts, index, anchor if large else None)
+                if pool is not None and (index + 1 < DIT_LAYERS or step + 1 < args.end_step):
+                    pending = pool.submit(read_ahead, parts, (index + 1) % DIT_LAYERS, large)
                 stamp = clock()
                 hidden, calls = layer.run(hidden, mods[index], buffers)
                 inference = duration(stamp)
@@ -76,11 +106,12 @@ def main():
                 release = duration(stamp)
                 rows.append({"step": step, "layer": index, "small_weights": layer.weight_load,
                              "session_create": layer.session_create, "inference": inference,
-                             "session_release": release, "calls": calls})
+                             "session_release": release, "calls": calls, **prefetch})
                 del layer
             stamp = clock()
             outer.end(step, hidden)
             steps.append({"step": step, "entry": entry, "exit": duration(stamp), **duration(begin)})
+            (args.item.parent / f"step{step}.ready").touch()
             print(f"Completed denoising step {step + 1}", flush=True)
 
     if args.end_step == 6:

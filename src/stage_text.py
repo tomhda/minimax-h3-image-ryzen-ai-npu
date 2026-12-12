@@ -1,6 +1,10 @@
 # Refiner weight mapping adapted and modified from Diffusers scripts/convert_minimax_h3_to_diffusers.py.
 """Stream Qwen3-VL text layers and prepare the transformer inputs."""
 import argparse
+import hashlib
+import json
+import os
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -136,6 +140,39 @@ def refine(refiner_path, embeds, height, width, record):
     return result, dict(tags=tags.numpy(), cos=cos.numpy(), sin=sin.numpy())
 
 
+def embedding_path(directory, config, tokens, threads):
+    # Positions and the token refiner are rebuilt for each image shape.
+    key = ["h3-text-v1", config["text_repo"], config["text_revision"], str(config["text_encoder_path"]),
+           config["image_revision"], torch.__version__, threads, tokens]
+    return directory / (hashlib.sha256(json.dumps(key).encode()).hexdigest() + ".npy")
+
+
+def prompt_embeddings(args, config, tokens, record):
+    path = embedding_path(args.text_cache, config, tokens, args.threads) if args.text_cache else None
+    record["cache"] = "miss" if path else "off"
+    if path and path.is_file():
+        start = clock()
+        value = np.load(path, allow_pickle=False)
+        if value.shape != (1, len(tokens), 5120) or value.dtype != np.float32 or not np.isfinite(value).all():
+            raise ValueError(f"Invalid cached text embeddings: {path}")
+        record.update(cache="hit", embedding_and_index=duration(start), layers=[])
+        return value
+    value = encode(config["text_encoder_path"], tokens, args.read_workers, record)
+    if not np.isfinite(value).all():
+        raise RuntimeError("Non-finite text embeddings")
+    if path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+        pending = Path(stream.name)
+        try:
+            with stream:
+                np.save(stream, value)
+            os.replace(pending, path)
+        finally:
+            pending.unlink(missing_ok=True)
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
@@ -143,6 +180,7 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--threads", required=True, type=int)
     parser.add_argument("--read-workers", required=True, type=int)
+    parser.add_argument("--text-cache", type=Path)
     args = parser.parse_args()
     config = load_config(args.config)
     torch.set_num_threads(args.threads)
@@ -161,9 +199,7 @@ def main():
     if not tokens:
         raise ValueError("Prompt contains no tokens")
     with torch.no_grad():
-        embeds = encode(config["text_encoder_path"], tokens, args.read_workers, record)
-        if not np.isfinite(embeds).all():
-            raise RuntimeError("Non-finite text embeddings")
+        embeds = prompt_embeddings(args, config, tokens, record)
         refined, geometry = refine(Parts(config).refiner, embeds, item["latent_height"], item["latent_width"], record)
         if not np.isfinite(refined).all():
             raise RuntimeError("Non-finite refiner output")

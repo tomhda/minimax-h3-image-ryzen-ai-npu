@@ -158,19 +158,37 @@ class AttentionGraph:
         return model
 
 
-def dit_attention(q_scale, k_scale, order):
-    g = AttentionGraph([1, 1280, 3072])
+def attention_inputs(image_rows):
+    rows = image_rows + 256
+    g = AttentionGraph([1, rows, 3072])
     for name in ("q", "k", "v", "mark"):
         g.input(name)
     for name in ("cos", "sin"):
-        g.input(name + "_image", [1024, 64])
+        g.input(name + "_image", [image_rows, 64])
         g.input(name + "_text", [256, 64])
-    g.const("positions", np.arange(1280, dtype=np.int64)[None])
+    g.const("positions", np.arange(rows, dtype=np.int64)[None])
     g.const("eye", np.eye(3072, dtype=np.float32))
+    return g
+
+
+def attention_output(g, rows, suffix):
+    for name in ("cos", "sin"):
+        g.op("Concat", [name + "_image", name + "_text"], name, [rows, 64], axis=0)
+    g.op("MatMul", ["v", "eye"], "v_real")
+    g.op("MatMul", ["mark", "eye"], "v_mark")
+    for tag, value in (("y0", "v_real"), ("a", "v_mark")):
+        for name in ("q", "k"):
+            g.op("RotaryEmbedding", [name + suffix, "positions", "cos", "sin"], tag + "_" + name,
+                 domain="com.microsoft", num_heads=24, interleaved=1, rotary_embedding_dim=128)
+        g.op("MultiHeadAttention", [tag + "_q", tag + "_k", value], tag, domain="com.microsoft", num_heads=24)
+    g.op("Div", ["y0", "a"], "Y")
+
+
+def dit_attention(q_scale, k_scale, order):
+    g = attention_inputs(1024)
     g.const("rn_flat", np.array([1, 1280, 3072], np.int64))
     g.const("rn_heads", np.array([1, 1280, 24, 128], np.int64))
     # Preserve value-info order used by the Ryzen AI partition passes.
-    norm_info = []
     for name, weight in (("q", q_scale), ("k", k_scale)):
         g.const(name + "_norm_weight", weight[order].astype(np.float32))
         g.op("MatMul", [name, "eye"], name + "_rn_mm")
@@ -179,18 +197,17 @@ def dit_attention(q_scale, k_scale, order):
              name + "_rn_normalized", [1, 1280, 24, 128], axis=-1, epsilon=1e-5)
         g.op("Reshape", [name + "_rn_normalized", "rn_flat"], name + "_rn_flat")
     norm_info, g.info = g.info, []
-    for name in ("cos", "sin"):
-        g.op("Concat", [name + "_image", name + "_text"], name, [1280, 64], axis=0)
-    g.op("MatMul", ["v", "eye"], "v_real")
-    g.op("MatMul", ["mark", "eye"], "v_mark")
-    for tag, value in (("y0", "v_real"), ("a", "v_mark")):
-        for name in ("q", "k"):
-            g.op("RotaryEmbedding", [name + "_rn_flat", "positions", "cos", "sin"], tag + "_" + name,
-                 domain="com.microsoft", num_heads=24, interleaved=1, rotary_embedding_dim=128)
-        g.op("MultiHeadAttention", [tag + "_q", tag + "_k", value], tag, domain="com.microsoft", num_heads=24)
-    g.op("Div", ["y0", "a"], "Y")
+    attention_output(g, 1280, "_rn_flat")
     g.info.extend(norm_info)
     return g.model("heads24_m1280")
+
+
+def shared_attention(image_rows):
+    """One graph for all 50 layers. The CPU applies the per-layer Q/K scales."""
+    rows = image_rows + 256
+    g = attention_inputs(image_rows)
+    attention_output(g, rows, "")
+    return g.model(f"shared_heads24_m{rows}")
 
 
 def vae_attention():

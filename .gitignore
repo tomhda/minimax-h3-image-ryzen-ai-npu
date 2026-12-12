@@ -3,6 +3,7 @@
 /parts/
 /outputs/
 /rebuild/
+/cache/
 /vendor/
 *.onnx
 *.onnx.data

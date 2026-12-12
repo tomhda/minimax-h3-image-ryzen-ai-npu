@@ -11,6 +11,8 @@ DIT_LAYERS = 50
 VAE_LAYERS = 24
 STEPS = 6
 IMAGE_ROWS = 1024
+LARGE_IMAGE_ROWS = 4096
+SHARED_ATTENTION = ROOT / "cache" / "attention-4352-v1"
 MIN_IMAGE_ROWS = 576
 # Entries are input offset, output offset, hardware K and hardware N.
 PROJECTION_SHAPES = {

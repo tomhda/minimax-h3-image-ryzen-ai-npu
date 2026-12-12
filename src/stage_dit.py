@@ -16,13 +16,15 @@ def main():
     parser.add_argument("--item", required=True, type=Path)
     parser.add_argument("--restart", required=True, choices=("1", "3", "off"))
     parser.add_argument("--threads", required=True, type=int)
+    parser.add_argument("--fast", action="store_true")
     args = parser.parse_args()
     config = load_config(args.config)
     out = args.item.parent
     python = config["npu_python"]
     env = process_env(python, out / "tmp", config)
     size = STEPS if args.restart == "off" else int(args.restart)
-    starts = list(range(0, STEPS, size))
+    first_step = read_json(args.item).get("first_step", 0)
+    starts = list(range(first_step, STEPS, size))
     workers = {}
     records = []
 
@@ -34,6 +36,8 @@ def main():
                    "--config", str(args.config), "--item", str(args.item), "--out", str(folder),
                    "--first-step", str(first), "--end-step", str(min(first + size, STEPS)),
                    "--threads", str(args.threads)]
+        if args.fast:
+            command.append("--fast")
         if index:
             command += ["--previous", str(workers[index - 1][1])]
         with (folder / "process.log").open("wb") as log:

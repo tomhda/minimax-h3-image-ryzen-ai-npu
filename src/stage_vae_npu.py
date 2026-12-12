@@ -14,7 +14,8 @@ def norm(value, weight=None):
 
 
 class Decoder:
-    def __init__(self, npu, parts):
+    def __init__(self, npu, parts, fast=False):
+        self.fast = fast
         self.npu = npu
         self.parts = parts
         with np.load(parts.vae_small) as arrays:
@@ -32,10 +33,24 @@ class Decoder:
     def release_layer(self):
         self.sessions.clear()
         self.biases.clear()
-        gc.collect()
+        if not self.fast:
+            gc.collect()
 
     def linear(self, value, name):
         array = value.float().contiguous().numpy().reshape(-1, value.shape[-1])
+        if self.fast:
+            width = self.biases[name].numel()
+            outputs = np.empty((len(array), width), np.float32)
+            for start in range(0, len(array), 256):
+                chunk = array[start:start + 256]
+                if len(chunk) < 256:
+                    batch = np.zeros((256, array.shape[-1]), np.float32)
+                    batch[:len(chunk)] = chunk
+                else:
+                    batch = chunk
+                result = self.sessions[name].run(None, {"A": batch[None]})[0]
+                outputs[start:start + len(chunk)] = result[0, :len(chunk)]
+            return torch.from_numpy(outputs).reshape(*value.shape[:-1], width).add_(self.biases[name])
         outputs = []
         for start in range(0, len(array), 256):
             chunk = array[start:start + 256]
@@ -94,7 +109,12 @@ class Decoder:
             self.load_layer(index)
             create = duration(stamp)
             stamp = clock()
-            hidden = self.block(hidden, index, rotary)
+            # The decoder attends within each image tile. Bound the intermediate
+            # buffers at 2K without loading the projection weights again.
+            if latent.shape[-2] * latent.shape[-1] > 64 * 64 and len(hidden) > 25:
+                hidden = torch.cat([self.block(batch, index, rotary) for batch in hidden.split(25)])
+            else:
+                hidden = self.block(hidden, index, rotary)
             infer = duration(stamp)
             stamp = clock()
             self.release_layer()

@@ -23,11 +23,14 @@ def decode_cpu(model, latent):
     groups = {}
     for index, tile in enumerate(tiles):
         groups.setdefault(tuple(tile.shape), []).append(index)
+    batch_limit = 25 if latent.shape[-2] * latent.shape[-1] > 64 * 64 else len(tiles)
     for indices in groups.values():
-        batch = torch.cat([tiles[index] for index in indices])
-        decoded = model.decoder(model.post_quant_conv(batch))
-        for position, index in enumerate(indices):
-            result[index] = decoded[position:position + 1]
+        for start in range(0, len(indices), batch_limit):
+            chunk = indices[start:start + batch_limit]
+            batch = torch.cat([tiles[index] for index in chunk])
+            decoded = model.decoder(model.post_quant_conv(batch))
+            for position, index in enumerate(chunk):
+                result[index] = decoded[position:position + 1]
     grid = [result[i:i + len(x_starts)] for i in range(0, len(result), len(x_starts))]
     return model._stitch_tiles(grid, y_overlaps, x_overlaps)
 
@@ -38,6 +41,7 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--kind", choices=("cpu", "npu"), required=True)
     parser.add_argument("--threads", type=int, required=True)
+    parser.add_argument("--fast", action="store_true")
     args = parser.parse_args()
     config = load_config(args.config)
     torch.set_num_threads(args.threads)
@@ -73,7 +77,7 @@ def main():
     with torch.inference_mode():
         stamp = clock()
         if args.kind == "npu":
-            model = Decoder(Npu(config, args.threads), Parts(config))
+            model = Decoder(Npu(config, args.threads), Parts(config), fast=args.fast)
             init = duration(stamp)
             image, layers, pre, post = model.decode(latent)
             record["layers"] = layers
@@ -90,7 +94,13 @@ def main():
     mean = torch.tensor((0.485, 0.456, 0.406)).view(1, -1, 1, 1)
     std = torch.tensor((0.229, 0.224, 0.225)).view(1, -1, 1, 1)
     pixels = (((image * std + mean).clamp(0, 1) * 255).clamp(0, 255).to(torch.uint8))[0]
-    Image.fromarray(pixels.permute(1, 2, 0).numpy()).save(args.out / "image.png")
+    result = Image.fromarray(pixels.permute(1, 2, 0).numpy())
+    item = read_json(args.out / "item.json")
+    if result.size != (item["canvas_width"], item["canvas_height"]):
+        raise RuntimeError(f"Unexpected decoder image size: {result.size}")
+    if result.size != (item["width"], item["height"]):
+        result = result.resize((item["width"], item["height"]), Image.Resampling.LANCZOS)
+    result.save(args.out / "image.png")
     record["pre_post"] = add_times([prep, pre, post, duration(stamp)])
     save_json(args.out / "vae_log.json", record | {"status": "complete"})
     if args.kind == "npu":

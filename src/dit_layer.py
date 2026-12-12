@@ -3,8 +3,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from common import PROJECTIONS, PROJECTION_SHAPES, clock, duration
-from model import FFN_WIDTH, FRAME_ROWS, HEAD_DIM, HEADS, IMAGE_ROWS, WIDTH
+from common import LARGE_IMAGE_ROWS, PROJECTIONS, PROJECTION_SHAPES, clock, duration
+from model import FFN_WIDTH, HEAD_DIM, HEADS, IMAGE_ROWS, TEXT_LIMIT, WIDTH
 
 TILE_ROWS = 256
 MATRIX_WIDTHS = dict(zip(PROJECTIONS, (21504, WIDTH, 2 * FFN_WIDTH, WIDTH)))
@@ -44,17 +44,40 @@ class Matrix:
         self.session = npu.session(directory / "replaced.onnx", "dit")
         cap = max(k0 + width for k0, _, width, _ in pieces)
         shape = (1, TILE_ROWS, cap)
-        self.fp = aligned(shape, np.float32, zero=True)
-        self.bf = aligned(shape, np.uint16)
+        self.bf = aligned(shape, np.uint16, zero=casts is None)
+        if casts is None:
+            self.input_bf = torch.from_numpy(self.bf).view(torch.bfloat16)
+        else:
+            self.fp = aligned(shape, np.float32, zero=True)
         self.binding = self.session.io_binding()
         self.binding.bind_input("A", "cpu", 0, 16, shape, self.bf.ctypes.data)
         self.outputs = []
         for index, (_, offset, _, width) in enumerate(pieces):
             shape = (1, TILE_ROWS, width)
             raw = aligned(shape, np.uint16)
-            fp = aligned(shape, np.float32)
+            fp = aligned(shape, np.float32) if casts is not None else None
             self.binding.bind_output(f"b{index}_Y", "cpu", 0, 16, shape, raw.ctypes.data)
             self.outputs.append((offset, raw, fp))
+
+    def into_tensor(self, source, target):
+        # IOBinding still owns a full 256-row transfer. Channel and row padding
+        # must remain zero even after a preceding full tile.
+        count = len(source)
+        self.input_bf[0, :count, :self.input_width].copy_(source)
+        if count < TILE_ROWS:
+            self.input_bf[0, count:].zero_()
+        self.binding.synchronize_inputs()
+        self.session.run_with_iobinding(self.binding)
+        self.binding.synchronize_outputs()
+        for index, (offset, raw, _) in enumerate(self.outputs):
+            width = min(raw.shape[2], self.output_width - offset)
+            part = torch.from_numpy(raw).view(torch.bfloat16)[0, :count, :width]
+            dest = target[:, offset:offset + width]
+            if index and offset == 0:
+                # K split. Accumulate the second partial into an fp32 destination.
+                dest.add_(part)
+            else:
+                dest.copy_(part)
 
     def into(self, array, target):
         np.copyto(self.fp[:, :, :self.input_width], array)
@@ -80,37 +103,57 @@ class Matrix:
 
 
 class LayerBuffers:
-    def __init__(self, geometry):
+    def __init__(self, geometry, large=False):
         self.geometry = geometry
+        self.large = large
+        image_capacity = LARGE_IMAGE_ROWS if large else IMAGE_ROWS
+        frame = image_capacity + TEXT_LIMIT
         tags = geometry["tags"]
         self.rows = len(tags)
+        if not 0 < self.rows <= frame:
+            raise ValueError("Sequence exceeds the attention frame")
         nt = int((tags == tags[0]).sum())
         self.slices = ((slice(0, nt), int(tags[0])), (slice(nt, self.rows), int(tags[-1])))
         self.input = {}
         self.output = {}
-        cos = np.ones((FRAME_ROWS, 64), np.float32)
-        sin = np.zeros((FRAME_ROWS, 64), np.float32)
+        self.frame = frame
+        cos = np.ones((frame, 64), np.float32)
+        sin = np.zeros((frame, 64), np.float32)
         cos[:self.rows, :48] = geometry["cos"][:, :48].numpy()
         sin[:self.rows, :48] = geometry["sin"][:, :48].numpy()
         self.feeds = []
+        mark = np.zeros((1, frame, 3072), np.float32)
+        mark[:, :self.rows] = 1
         for _ in HEAD_GROUPS:
-            feed = {name: np.zeros((1, FRAME_ROWS, 3072), np.float32) for name in ("q", "k", "v", "mark")}
-            feed["mark"][:, :self.rows] = 1
+            feed = {name: np.zeros_like(mark) for name in ("q", "k", "v")}
+            feed["mark"] = mark
             for name, array in (("cos", cos), ("sin", sin)):
-                feed[f"{name}_image"] = array[:IMAGE_ROWS]
-                feed[f"{name}_text"] = array[IMAGE_ROWS:]
+                feed[f"{name}_image"] = array[:image_capacity]
+                feed[f"{name}_text"] = array[image_capacity:]
             self.feeds.append(feed)
 
     def matrix(self, name, matrix, value, times):
+        if matrix.casts is None:
+            if name not in self.output:
+                self.output[name] = torch.empty((self.rows, MATRIX_WIDTHS[name]), dtype=torch.float32)
+            output = self.output[name]
+            calls = []
+            for start in range(0, self.rows, TILE_ROWS):
+                tile = slice(start, start + TILE_ROWS)
+                stamp = clock()
+                matrix.into_tensor(value[tile], output[tile])
+                calls.append(duration(stamp))
+            times[name] = calls
+            return output
         array = value.numpy()
         if name not in self.input:
-            self.input[name] = np.zeros((FRAME_ROWS, array.shape[1]), np.float32)
-            self.output[name] = np.empty((FRAME_ROWS, MATRIX_WIDTHS[name]), np.float32)
+            self.input[name] = np.zeros((self.frame, array.shape[1]), np.float32)
+            self.output[name] = np.empty((self.frame, MATRIX_WIDTHS[name]), np.float32)
         padded = self.input[name]
         output = self.output[name]
         np.copyto(padded[:self.rows], array)
         calls = []
-        for start in range(0, FRAME_ROWS, TILE_ROWS):
+        for start in range(0, self.frame, TILE_ROWS):
             stop = start + TILE_ROWS
             stamp = clock()
             matrix.into(padded[None, start:stop], output[None, start:stop])
@@ -118,18 +161,21 @@ class LayerBuffers:
         times[name] = calls
         return torch.from_numpy(output[:self.rows])
 
-    def attention(self, session, qkv, times):
+    def attention(self, session, qkv, times, weights):
         q, k, v = qkv.reshape(-1, HEADS, 3, HEAD_DIM).unbind(2)
+        if self.large:
+            q = F.rms_norm(q, (HEAD_DIM,), weights["attn.q_norm.weight"], 1e-5)
+            k = F.rms_norm(k, (HEAD_DIM,), weights["attn.k_norm.weight"], 1e-5)
         outputs = []
         attention_times = []
         for feed, (head, count) in zip(self.feeds, HEAD_GROUPS):
             for name, value in (("q", q), ("k", k)):
-                target = feed[name].reshape(1, FRAME_ROWS, 24, HEAD_DIM)[0, :self.rows, :count]
+                target = feed[name].reshape(1, self.frame, 24, HEAD_DIM)[0, :self.rows, :count]
                 source = value.numpy()[:, head:head + count]
                 np.copyto(target[..., :96:2], source[..., :48])
                 np.copyto(target[..., 1:96:2], source[..., 48:96])
                 np.copyto(target[..., 96:], source[..., 96:])
-            target = feed["v"].reshape(1, FRAME_ROWS, 24, HEAD_DIM)[0, :self.rows, :count]
+            target = feed["v"].reshape(1, self.frame, 24, HEAD_DIM)[0, :self.rows, :count]
             np.copyto(target, v.numpy()[:, head:head + count])
         for feed in self.feeds:
             stamp = clock()
@@ -142,14 +188,17 @@ class LayerBuffers:
 
 
 class Layer:
-    def __init__(self, npu, casts, parts, index):
+    def __init__(self, npu, casts, parts, index, shared_attention=None):
         stamp = clock()
+        names = ["norm1.weight", "norm2.weight"]
+        if shared_attention is not None:
+            names.extend(("attn.q_norm.weight", "attn.k_norm.weight"))
         with np.load(parts.small(index)) as weights:
-            self.weights = {name: torch.from_numpy(weights[name].copy())
-                            for name in ("norm1.weight", "norm2.weight")}
+            self.weights = {name: torch.from_numpy(weights[name].copy()) for name in names}
         self.weight_load = duration(stamp)
         stamp = clock()
-        self.attention = npu.session(parts.attention(index) / "replaced.onnx", "attention")
+        self.attention = shared_attention if shared_attention is not None else npu.session(
+            parts.attention(index) / "replaced.onnx", "attention")
         self.matrices = {name: Matrix(npu, casts, parts.dit_matrix(index, name), name) for name in PROJECTIONS}
         self.session_create = duration(stamp)
 
@@ -173,10 +222,13 @@ class Layer:
             return F.rms_norm(value, (value.shape[-1],), self.weights[weight], 1e-5)
 
         qkv = project("qkv", affine(norm(hidden, "norm1.weight"), 1, 0))
-        attention = project("out", buffers.attention(self.attention, qkv, times))
+        attention = project("out", buffers.attention(self.attention, qkv, times, self.weights))
         hidden = residual(attention, 2, hidden)
         combined = project("fc1", affine(norm(hidden, "norm2.weight"), 4, 3))
-        active = F.silu(combined[:, :FFN_WIDTH]).mul_(combined[:, FFN_WIDTH:])
+        # The next fc1 overwrites this buffer. Reuse its first half as the
+        # activation for the direct bf16 path, including the 4,096-image-row case.
+        active = F.silu(combined[:, :FFN_WIDTH], inplace=self.matrices["fc1"].casts is None)
+        active.mul_(combined[:, FFN_WIDTH:])
         result = residual(project("fc2", active), 5, hidden)
         if not bool(torch.isfinite(result).all()):
             raise RuntimeError("Non-finite transformer layer output")

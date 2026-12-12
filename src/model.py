@@ -33,6 +33,12 @@ class Outer:
         else:
             noise = torch.randn((1, 24, 1, self.height, self.width),
                                 generator=torch.Generator(device="cpu").manual_seed(item["seed"]), dtype=torch.float32)
+            if item.get("img2img"):
+                initial = torch.from_numpy(np.load(text_path / "initial.npy", allow_pickle=False))
+                if initial.shape != (1, 24, self.height, self.width) or not torch.isfinite(initial).all():
+                    raise ValueError("Invalid initial latent")
+                sigma = self.sigmas[item["first_step"]]
+                noise = initial.unsqueeze(2) * (1 - sigma) + noise * sigma
             self.latents = noise.reshape(1, 24, 1, self.height // 2, 2, self.width // 2, 2)
             self.latents = self.latents.permute(0, 2, 3, 5, 1, 4, 6)
             self.latents = self.latents.reshape(-1, 96).contiguous()
