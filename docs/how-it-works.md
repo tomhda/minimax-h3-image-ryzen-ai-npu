@@ -26,25 +26,83 @@ Each layer has four int4 projections and one DynamicDispatch attention session. 
 
 Asymmetric int4 quantization uses 128 input channels per group and selects the lowest squared error among nine clip ranges. The packer pads channels to shapes supported by the Ryzen AI Software kernels. The host casts each 256-row input tile to bf16 and converts the output pieces to fp32. It sums the input-width partial results in fp32 in their original order. The default path processes all five or seventeen tiles in the selected frame.
 
-Attention uses one fixed-shape SD DynamicDispatch graph three times, for groups of 24, 24 and 8 heads. The host interleaves the rotary channel pairs and pads the last group to 24 heads. The 1,280-row graph applies Q/K RMS normalization and RoPE. The larger graph takes pre-normalized Q/K and applies the same RoPE. It computes attention on both V and a validity mark. Dividing the first result by the second removes the contribution of padded rows to the softmax denominator.
+Attention uses one fixed-shape SD DynamicDispatch graph three times, for groups of 24, 24 and 8 heads. The host interleaves the rotary channel pairs and pads the last group to 24 heads. The per-layer 1,280-row graph applies Q/K RMS normalization and RoPE. The shared graphs take pre-normalized Q/K and apply the same RoPE. Each graph computes attention on both V and a validity mark. Dividing the first result by the second removes the contribution of padded rows to the softmax denominator.
 
 CPU tensors provide the timestep embeddings and the six modulation arrays. At each step the CPU projects the latent patches, places the text features in front of the image sequence, applies the step's output head, and advances the latent with the velocity-form schedule.
 
 ### Fast mode
 
-`-Fast` writes the active rows into the bf16 views of the input buffers bound to ONNX Runtime. It zeroes the unused rows of the last tile and converts the returned bf16 pieces directly into the fp32 destination. Input-width splits still accumulate in the original order. The first half of the fc1 buffer holds the SiLU result until fc2 consumes it.
+`-Fast` writes the active rows into the bf16 views of the input buffers bound to ONNX Runtime. It zeroes the unused rows of the last tile. For qkv and fc1, the CPU converts the first bf16 partial to fp32 and adds the second partial in place, 32 rows at a time. This keeps the original addition order. The first half of the fc1 buffer holds the SiLU result until fc2 consumes it.
+
+The CPU packs Q, K and V into the three attention inputs in blocks of 64 rows. For shared attention it also normalizes Q and K within each block. It reuses one fp32 buffer to join the three head groups. Both modes check each layer's output for NaN and infinity by reducing it to its minimum and maximum, avoiding a full-size boolean mask.
 
 A projection runs once per 256 rows of actual text and image tokens, rounded up. For 31 text tokens, a 768×768 canvas needs three calls per projection instead of five. A 1024×1024 canvas still uses five. The attention frame stays fixed in both cases.
 
 While one layer runs, a single background thread reads the next layer's projection data and any per-layer attention constants into the Windows file cache with a 2 MiB buffer. It makes no calls to the execution provider. `dit_log.json` records the elapsed read time (`read_ahead_s`) and the time the main thread waited for the read (`read_wait_s`). The two operations overlap. The decoder writes projection results into preallocated slices and skips the forced garbage collection after each layer.
 
+#### CPU changes in the first transformer layer
+
+On a Ryzen AI 7 PRO 350, we replayed layer 0 of step 1 with the same 1024×1024 `cafe-board` input, two CPU threads and shared attention. The two versions of `-Fast` used the same live NPU sessions. After two warm-up pairs, we alternated the order for 12 measured pairs. All 24 layer outputs matched byte for byte.
+
+| Median per layer call | Previous CPU code | Blocked CPU code |
+|---|---:|---:|
+| Whole layer | 459.2 ms | 417.8 ms |
+| Projection and attention calls | 342.9 ms | 341.5 ms |
+| Work outside those calls | 113.0 ms | 78.2 ms |
+
+The whole layer took 9.0% less time. Projection calls include host transfers and conversion. The last row measures the remainder of each call before taking the median, so the medians need not add up. These timings exclude session setup, release and all other layers.
+
+#### Six-step check with a cached prompt
+
+We also ran all 300 layer calls with seed 1234, `-Fast -SharedAttention`, no resident layers and the NPU decoder. A separate CPU rendering job was active. The first row comes from the [shared graph test](#measuring-1280-row-reuse) below.
+
+| Run | Layer work outside projection and attention calls | DiT wall time | Text stage | End to end |
+|---|---:|---:|---:|---:|
+| Previous CPU code, first run | 43.54 s | 302.1 s | 21.7 s | 364.4 s |
+| Previous CPU code, repeat | 45.41 s | 327.2 s | 47.7 s | 411.4 s |
+| Blocked CPU code | 24.72 s | 306.8 s | 18.9 s | 360.7 s |
+
+The layer work column sums the time inside each layer after subtracting its projection and attention calls. It excludes step entry and exit. Startup and background load varied enough to affect the overall times. The new run matched the first run's text embeddings, final latent and PNG byte for byte. The repeat with the previous code produced a different final latent and PNG (35.51 dB PSNR against the other two runs). We have not isolated the cause.
+
 ### Session lifetime and processor affinity
 
-The runtime creates, runs and releases one layer's projections and attention at a time. It keeps one SD DynamicDispatch session alive in each NPU process. In the layer residency experiment, one additional resident transformer layer used about 1.26 GB of NPU shared memory. Shared memory was 1.76 GB with zero resident layers and 9.32 GB with six. The machine exposed 15.9 GB of NPU shared memory. One-layer streaming fits this budget.
+By default the runtime creates, runs and releases one layer at a time, keeping one SD DynamicDispatch session alive in each NPU process. In the layer residency experiment, one additional resident transformer layer used about 1.26 GB of NPU shared memory. Shared memory was 1.76 GB with zero resident layers and 9.32 GB with six. The machine exposed 15.9 GB of NPU shared memory.
+
+`-ResidentLayers N` lets a worker keep the first N layers for subsequent denoising steps. A layer is retained only when the worker has another step and available physical memory is at least 2 GB above the configured floor. The next step reuses the projections and their bound buffers, while recomputing all activations from the new input. The worker skips read-ahead for cached layers and releases them on their final use. Check `segments[].layers[].reused` and `retained` in `dit_log.json` for the actual counts.
 
 The first projection call after session creation can take longer as more sessions are created in a process. The transformer starts after the text worker exits and releases its weights. By default a fresh worker takes over after step 3, starting from a saved latent. Imports can overlap during denoising. Session creation waits for the previous worker to exit. The decoder follows the same rule.
 
 On a single processor group with unequal EfficiencyClass values, the generation process selects the highest class and its children inherit the affinity. The Ryzen AI 7 PRO 350 used for verification has eight Zen 5 and eight Zen 5c logical processors. A homogeneous CPU keeps its inherited affinity. The generator requests display and system execution state for the duration of the run and checks available physical memory.
+
+### Parallel session loading
+
+`-Fast -ParallelLoad` uses the ONNX Runtime C API supplied with Ryzen AI Software 1.8.0. The worker checks the DLL version and uses one environment for attention and all 200 int4 projection graphs. The model files stay the same. This path expects the packaged projections with their own `replaced.onnx.data` files. Omit `-ParallelLoad` for development graphs that use `source_refs.json`.
+
+The main thread registers the custom operators and prepares the session options for every projection before starting the pool. Each layer then goes through three phases.
+
+1. Four threads create the qkv, out, fc1 and fc2 sessions. They wait 0, 3, 6 and 9 ms respectively before calling `CreateSession`. These delays are relative to the start of each task. The worker waits for all four sessions to be ready.
+2. The main thread runs the layer in order. Only file reads for the next layer can overlap inference.
+3. The four threads release the projection sessions together unless the layer is retained. The next layer waits for the group to finish.
+
+In an earlier four-thread test, preparing options and registering custom operators inside each loading thread led to an access violation during session creation in step two. Preparing the options up front passed a three-step test with a byte-identical checkpoint. The cause of the failure is still unknown. The serial path remains the default.
+
+The `parallel_load` fields in `gen_summary.json` and each segment of `dit_log.json` identify the selected path. Each segment also records the requested spacing in `projection_start_gap_s`. Session creation and release times measure elapsed time for each group, including the wait for its slowest thread.
+
+#### Why stagger the four starts?
+
+The first tile of a projection is usually slower than the rest. When all four sessions started together, some projections also took much longer on every subsequent tile. We tested a 3 ms gap between starts on the Ryzen AI 7 PRO 350. The calls still overlap during setup. The tile order, input buffers and weights are unchanged.
+
+To isolate the later calls, we used `segments[].layers[].calls` in `dit_log.json`. For each of qkv, out, fc1 and fc2, we discarded the first call and pooled the remaining `wall_s` values. With 1,024 image tokens and 31 text tokens, this gives four later calls per projection across 50 layers and six steps, or 4,800 timings per image. These include input and output conversion. The 95th percentile is the 4,560th smallest time.
+
+| Run | Session loading | Total for later calls | 95th percentile | Calls over 25 ms |
+|---:|---|---:|---:|---:|
+| 1 | Simultaneous starts | 81.08 s | 41.97 ms | 1,094 |
+| 2 | Serial | 53.13 s | 16.66 ms | 0 |
+| 3 | Simultaneous starts | 78.50 s | 39.33 ms | 1,001 |
+| 4 | 3 ms gap | 51.06 s | 16.53 ms | 0 |
+| 5 | 3 ms gap | 49.69 s | 15.74 ms | 0 |
+
+The [per-layer measurements](measurements/parallel-load.csv) include all five calls for each projection, numbered from 1. Steps and layer indices start at 0. The creation and release columns cover each layer's four sessions. The [end-to-end measurements](../README.md#parallel-session-loading) also include worker initialization and the shared attention graph. All five runs produced identical three-step checkpoints and final PNGs. The reason for the slower calls with simultaneous starts is unknown. The 3 ms setting has only been measured on this machine.
 
 ### Shared attention for larger images
 
@@ -52,17 +110,44 @@ Above 1,024 image tokens, the host applies each layer's Q/K RMS normalization in
 
 On first use, `src/large_attention.py` builds this graph from its dimensions and the installed Ryzen AI Software. It checks the result for a constant value input with padded rows and publishes the directory only after the check succeeds. The cache takes about 54 MB. The 50 original attention graphs remain available for smaller canvases. The projections reuse the installed int4 weights at every size.
 
+With `-SharedAttention`, the same approach uses a 1,280-row graph for 576–1,024 image tokens. A six-step run with the default worker restart uses two attention sessions across 300 layer calls. The per-layer Q/K scales are still loaded from each layer's own weights. Moving normalization to the CPU changes rounding, so compare images as well as timings before choosing this option.
+
 #### Checking the shared graph
 
-Run `python validation/check_large_attention.py` in the NPU environment. The test samples queries around padding and rotary-position boundaries, including heads on both sides of the 24-head groups. It compares the generation path with an fp32 reference and a control that applies normalization and rotation on the CPU before passing the selected heads to the same NPU attention kernel.
+Run `python validation/check_large_attention.py` in the NPU environment for 4,352 rows or add `--frame 1k` for 1,280 rows. The test samples queries around padding and rotary-position boundaries, including heads on both sides of the 24-head groups. It compares the generation path with an fp32 reference and a control that applies normalization and rotation on the CPU before passing the selected heads to the same NPU attention kernel.
 
 | Image tokens | Text tokens | Generation path vs fp32 | Control vs fp32 | Generation path vs control |
 |---:|---:|---:|---:|---:|
-| 1,056 | 31 | 4.53% | 4.25% | 2.24% |
-| 4,096 | 31 | 5.06% | 4.67% | 2.14% |
-| 4,096 | 256 | 5.07% | 4.84% | 2.05% |
+| 576 | 31 | 4.30% | 3.99% | 2.18% |
+| 1,024 | 31 | 4.65% | 4.30% | 2.19% |
+| 1,024 | 256 | 4.99% | 4.81% | 2.18% |
+| 1,056 | 31 | 4.63% | 4.29% | 2.26% |
+| 4,096 | 31 | 5.07% | 4.73% | 2.12% |
+| 4,096 | 256 | 5.20% | 4.94% | 2.08% |
 
 Values measure relative L2 differences on synthetic attention queries. The check requires finite outputs, less than 5% difference between the two NPU paths and at most one percentage point more error against fp32 than the control. For a separate 5% fp32 limit, add `--max-fp32-l2 0.05`. Both 4,096-token cases exceeded that stricter limit on the verified system.
+
+#### Measuring 1,280-row reuse
+
+On a Ryzen AI 7 PRO 350, we generated `cafe-board` at 1024×1024 with seed 1234, six steps, a cached prompt and the NPU decoder. Both runs used `-Fast` and the default three-step worker lifetime. The shared graph was compiled before timing. Background CPU load and startup time varied, so the difference between these two single runs includes more than the effect of sharing attention.
+
+| Setting | DiT session creation | DiT session release | DiT wall time | End to end |
+|---|---:|---:|---:|---:|
+| Per-layer attention | 132.76 s | 32.76 s | 416.5 s | 510.1 s |
+| `-SharedAttention` | 70.49 s | 26.65 s | 302.1 s | 364.4 s |
+
+The text embeddings matched exactly. The shared run differed from the per-layer run by 0.116 relative L2 in the final latent. The two PNGs had a PSNR of 24.39 dB. This measures a difference between two generated images. Neither image is a reference for quality.
+
+To check the direction of the timing change, we replayed the first three layers three times with the same first-step inputs in one process. We measured per-layer attention, shared attention and shared attention with the first two layers retained, then reversed the order. Each time includes session creation, inference and release for the nine calls, excluding the initial anchor sessions.
+
+| Order | Per-layer | Shared | Shared with two layers retained |
+|---|---:|---:|---:|
+| Forward | 9.835 s | 8.597 s | 7.084 s |
+| Reverse | 9.984 s | 8.794 s | 7.006 s |
+
+All 18 layer outputs from the two retention tests matched the corresponding shared-attention outputs byte for byte. Only two of 50 layers would be retained during a full run. The savings in this three-layer test do not scale to the whole image.
+
+With all 50 layers and the same saved input, the first three denoising steps took 155.59 s with shared attention alone and 157.24 s with `-ResidentLayers 2`. Four layer calls reused sessions. The checkpoint after step three matched byte for byte. Sampled peak NPU shared memory for the worker rose from 1.50 to 3.75 GB. We saw no overall benefit from retaining two layers in this test and leave retention off by default.
 
 ## Source image
 

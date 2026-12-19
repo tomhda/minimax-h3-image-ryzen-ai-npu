@@ -22,6 +22,9 @@ class Npu:
         self.threads = threads
         self.sd_env()
         self.dll_directory = os.add_dll_directory(str(self.deployment))
+        self._register()
+
+    def _register(self):
         self.library = ctypes.CDLL(str(self.dll))
         previous = Path.cwd()
         try:
@@ -51,6 +54,14 @@ class Npu:
                 return native_directory(root) / path.relative_to(root)
         return native_directory(path.parent) / path.name
 
+    @staticmethod
+    def projection_options(path):
+        return {
+            "dd_cache": str(path.parent / "cache"), "external_data_file": str(path.with_suffix(".pb.bin")),
+            "hybrid_opt_max_seq_length": "4096", "hybrid_opt_token_backend": "npu",
+            "custom_allocator": "ryzen_mm",
+        }
+
     def session(self, path, kind, compile_part=False):
         path = self.model_path(path)
         options = ort.SessionOptions()
@@ -73,11 +84,7 @@ class Npu:
             options.enable_cpu_mem_arena = False
             options.enable_mem_pattern = False
             options.add_provider_for_devices(self.devices, {})
-            for key, value in {
-                **cache, "external_data_file": str(path.with_suffix(".pb.bin")),
-                "hybrid_opt_max_seq_length": "4096", "hybrid_opt_token_backend": "npu",
-                "custom_allocator": "ryzen_mm",
-            }.items():
+            for key, value in self.projection_options(path).items():
                 options.add_session_config_entry(key, value)
             refs = path.with_name("source_refs.json")
             if refs.is_file():

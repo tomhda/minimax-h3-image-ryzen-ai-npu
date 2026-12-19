@@ -12,7 +12,7 @@ import onnx
 from safetensors import safe_open
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-from common import LARGE_IMAGE_ROWS, PROJECTIONS, load_config, save_json
+from common import IMAGE_ROWS, LARGE_IMAGE_ROWS, PROJECTIONS, load_config, save_json
 from graph_build import dit_attention, dit_projection, save_casts, save_packed, shared_attention, vae_attention, vae_projection
 from npu_config import Npu
 from windows_runtime import finish_npu
@@ -102,7 +102,8 @@ def main():
     parser.add_argument("--destination", required=True, type=Path)
     parser.add_argument("--scratch", required=True, type=Path)
     parser.add_argument("--strategy", required=True, type=Path)
-    parser.add_argument("--unit", choices=("dit", "vae", "vae-common", "casts", "attention-2k"), required=True)
+    shared_frames = {"attention-1k": IMAGE_ROWS, "attention-2k": LARGE_IMAGE_ROWS}
+    parser.add_argument("--unit", choices=("dit", "vae", "vae-common", "casts", *shared_frames), required=True)
     parser.add_argument("--layer", type=int)
     args = parser.parse_args()
     config = load_config(args.config)
@@ -124,8 +125,8 @@ def main():
         save_dit(args.layer, args.destination, args.scratch)
         with np.load(args.destination / "small.npz") as small:
             model = dit_attention(small["attn.q_norm.weight"], small["attn.k_norm.weight"], ORDER)
-    elif args.unit == "attention-2k":
-        model = shared_attention(LARGE_IMAGE_ROWS)
+    elif args.unit in shared_frames:
+        model = shared_attention(shared_frames[args.unit])
     else:
         save_vae(source, None, args.destination)
         model = vae_attention()
@@ -143,13 +144,14 @@ def main():
     for name in inputs:
         if name.startswith("cos"):
             inputs[name].fill(1)
-    if args.unit == "attention-2k":
+    if args.unit in shared_frames:
         # A constant V should survive normalization by the attention mass.
-        if dims["q"] != (1, LARGE_IMAGE_ROWS + 256, 3072):
+        image_rows = shared_frames[args.unit]
+        if dims["q"] != (1, image_rows + 256, 3072):
             raise RuntimeError("Unexpected shared attention frame")
         for key in ("v", "mark"):
-            inputs[key][:, :LARGE_IMAGE_ROWS] = 1
-            inputs[key][:, LARGE_IMAGE_ROWS:] = 0
+            inputs[key][:, :image_rows] = 1
+            inputs[key][:, image_rows:] = 0
         result = session.run(None, inputs)[0]
         if result.shape != dims["q"] or not np.allclose(result, 1, atol=0.02):
             raise RuntimeError("Invalid shared attention output")

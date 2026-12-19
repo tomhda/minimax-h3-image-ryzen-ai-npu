@@ -2,7 +2,9 @@
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -11,8 +13,8 @@ import torch
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from common import save_json
-from dit_layer import LayerBuffers, Matrix
+from common import PROJECTIONS, save_json
+from dit_layer import Layer, LayerBuffers, Matrix, all_finite
 from generate import canvas_size, configure_image, read_items
 from model import Outer
 from stage_encode import specialize_encoder
@@ -153,6 +155,204 @@ class TestGeneration(unittest.TestCase):
         (self.root / "initial.npy").unlink()
         self.assertTrue(torch.equal(Outer(parts, self.root, item, checkpoint).latents, result.latents))
 
+    def test_shared_attention_normalization(self):
+        # Small synthetic tensors. The ordinary 1K graph includes Q/K
+        # normalization. Both shared graphs must receive normalized rows.
+        geometry = {"tags": torch.tensor([1, 0, 0]), "cos": torch.ones(3, 48),
+                    "sin": torch.zeros(3, 48)}
+        qkv = torch.randn(3, 56, 3, 128)
+        weights = {"attn.q_norm.weight": torch.full((128,), .75),
+                   "attn.k_norm.weight": torch.full((128,), 1.25)}
+        with patch("dit_layer.IMAGE_ROWS", 4), patch("dit_layer.LARGE_IMAGE_ROWS", 6):
+            for large, shared in [(False, False), (False, True), (True, False)]:
+                buffers = LayerBuffers(geometry, large, shared_attention=shared)
+                session = Mock()
+                session.run.side_effect = lambda _, feed: [feed["v"]]
+                result = buffers.attention(session, qkv.reshape(3, -1), {}, weights)
+                torch.testing.assert_close(result, qkv[:, :, 2].reshape(3, -1))
+                self.assertEqual(session.run.call_count, 3)
+                for feed, start, stop in zip(buffers.feeds, (0, 24, 48), (24, 48, 56)):
+                    self.assertEqual(len(feed["cos_image"]), 6 if large else 4)
+                    for index, name in enumerate(("q", "k")):
+                        expected = qkv[:, start:stop, index]
+                        if shared or large:
+                            expected = torch.nn.functional.rms_norm(
+                                expected, (128,), weights[f"attn.{name}_norm.weight"], 1e-5)
+                        actual = feed[name].reshape(-1, 24, 128)
+                        np.testing.assert_allclose(actual[:3, :stop-start, :96:2], expected[:, :, :48].numpy())
+                        np.testing.assert_allclose(actual[:3, :stop-start, 1:96:2], expected[:, :, 48:96].numpy())
+                        np.testing.assert_allclose(actual[:3, :stop-start, 96:], expected[:, :, 96:].numpy())
+                        self.assertFalse(actual[3:].any())
+                        self.assertFalse(actual[:, stop-start:].any())
+
+    def test_fast_attention_matches_reference_across_blocks(self):
+        # Leave one row in the last block. Two different inputs also
+        # catch stale values in the reusable head and output buffers.
+        n = 129
+        geometry = {"tags": torch.arange(n) < 5, "cos": torch.ones(n, 48),
+                    "sin": torch.zeros(n, 48)}
+        gen = torch.Generator().manual_seed(5678)
+        weights = {f"attn.{k}_norm.weight": torch.randn(128, generator=gen) for k in ("q", "k")}
+        session = Mock()
+        session.run.side_effect = lambda _, feed: [feed["v"]]
+        with patch("dit_layer.IMAGE_ROWS", 128), patch("dit_layer.LARGE_IMAGE_ROWS", 160):
+            for large, shared in [(False, False), (False, True), (True, True)]:
+                ref = LayerBuffers(geometry, large, shared_attention=shared)
+                fast = LayerBuffers(geometry, large, shared_attention=shared, fast=True)
+                for _ in range(2):
+                    qkv = torch.randn(n, 56 * 3 * 128, generator=gen)
+                    expected = ref.attention(session, qkv, {}, weights)
+                    actual = fast.attention(session, qkv, {}, weights)
+                    self.assertTrue(torch.equal(actual, expected))
+                    for left, right in zip(ref.feeds, fast.feeds):
+                        for name in ("q", "k", "v"):
+                            np.testing.assert_array_equal(left[name], right[name])
+
+    def test_large_tensor_finiteness(self):
+        data = torch.linspace(-1e30, 1e30, 65537)
+        self.assertTrue(all_finite(data))
+        for index in (0, 17, 32768, -1):
+            for invalid in (float("inf"), float("-inf"), float("nan")):
+                corrupt = data.clone()
+                corrupt[index] = invalid
+                self.assertFalse(all_finite(corrupt))
+
+    def test_parallel_layer_waits_for_all_projections(self):
+        # A session must never be created while another session runs.
+        # Barriers also detect accidental serialization of either group.
+        opened, closed = [], []
+        barrier = Barrier(len(PROJECTIONS), timeout=5)
+
+        class Projection:
+            def __init__(self, npu, casts, path, name):
+                self.name = name
+                barrier.wait()
+                opened.append(name)
+
+            def close(self):
+                barrier.wait()
+                closed.append(self.name)
+
+        parts = Mock()
+        parts.small.return_value = self.root / "layer.npz"
+        np.savez(parts.small.return_value, **{
+            k: np.ones(1, np.float32) for k in ("norm1.weight", "norm2.weight",
+                                                "attn.q_norm.weight", "attn.k_norm.weight")})
+        with patch("dit_layer.Matrix", Projection), ThreadPoolExecutor(max_workers=4) as pool:
+            layer = Layer(None, None, parts, 0, object(), load_pool=pool)
+            self.assertCountEqual(opened, PROJECTIONS)
+            self.assertEqual(tuple(layer.matrices), PROJECTIONS)
+            self.assertFalse(closed)
+            layer.close()
+            self.assertCountEqual(closed, PROJECTIONS)
+
+    def test_native_buffer_lifetime(self):
+        # Exercise the adapter without loading ORT or a provider DLL.
+        with patch.dict(sys.modules, {"npu_config": SimpleNamespace(Npu=object, PROVIDER="mock")}):
+            from parallel_dit import Session
+        api = Mock()
+        session = Session(SimpleNamespace(api=api, env=None, memory=None), "test", None)
+        data = np.zeros((1, 2, 3), np.uint16)
+        outputs = {"b0_Y": data.copy(), "b1_Y": data.copy()}
+        api.run.side_effect = RuntimeError("test failure")
+        with self.assertRaisesRegex(RuntimeError, "test failure"):
+            session.run_into({"A": data}, outputs)
+        self.assertEqual([call.args[5] for call in api.tensor.call_args_list], [16] * 3)
+        self.assertEqual(api.release_tensor.call_count, 3)
+        api.reset_mock()
+        with self.assertRaisesRegex(ValueError, "contiguous"):
+            session.run_into({"q": data.astype(np.float32)}, {"Y": data[:, :, ::2]})
+        api.run.assert_not_called()
+        self.assertEqual(api.tensor.call_args.args[5], 1)
+        api.release_tensor.assert_called_once()
+
+    def test_projection_options_and_load_offsets(self):
+        with patch.dict(sys.modules, {"npu_config": SimpleNamespace(Npu=object, PROVIDER="mock")}):
+            import parallel_dit as native
+        backend = native.ParallelNpu()
+        backend.prepared = {}
+        backend.options = Mock(side_effect=lambda path, projection: path.parent.name)
+        backend.model_path = lambda path: path
+        parts = SimpleNamespace(dit_matrix=lambda i, name: self.root / str(i) / name)
+        with patch.object(native, "DIT_LAYERS", 1):
+            backend.prepare(parts)
+        self.assertEqual(backend.options.call_count, 4)
+        with (patch.object(native, "Session") as session,
+              patch.object(native.time, "sleep") as sleep):
+            for index, name in enumerate(PROJECTIONS):
+                path = parts.dit_matrix(0, name) / "replaced.onnx"
+                backend.session(path, "dit")
+                if index == 0:
+                    sleep.assert_not_called()
+                else:
+                    self.assertAlmostEqual(sleep.call_args.args[0], index * .003)
+                session.assert_called_with(backend, path, name)
+            self.assertEqual(sleep.call_count, 3)
+            self.assertEqual(backend.options.call_count, 4)
+        folder = parts.dit_matrix(0, "qkv")
+        folder.mkdir(parents=True)
+        (folder / "source_refs.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "packaged projection"):
+            backend.prepare(parts)
+
+    def test_worker_reuse_and_release(self):
+        # Run the worker control flow without importing the platform EP.
+        with patch.dict(sys.modules, {"npu_config": SimpleNamespace(Npu=Mock())}):
+            import stage_dit_worker as worker
+        save_json(self.root / "config.json", {"parts_path": ".", "min_available_gb": 4})
+        item = self.root / "item.json"
+        save_json(item, {"image_rows": 1024})
+        args = ["worker", "--config", str(self.root / "config.json"), "--out", str(self.root),
+                "--item", str(item), "--threads", "2", "--first-step", "2", "--end-step", "5",
+                "--fast", "--shared-attention", "--resident-layers", "2"]
+        outer = Mock()
+        outer.begin.return_value = (0, [0, 1, 2])
+        outer.latents = torch.zeros(1)
+        for available, hits, parallel in [(8_000_000_000, 4, False), (5_000_000_000, 0, False),
+                                          (8_000_000_000, 4, True), (5_000_000_000, 0, True)]:
+            layers = []
+            backend = Mock()
+            backend.return_value.projection_start_gap_s = .003
+            argv = args + (["--parallel-load"] if parallel else [])
+
+            def make_layer(npu, casts, parts, index, attention, *, load_pool):
+                if parallel:
+                    self.assertIsInstance(load_pool, ThreadPoolExecutor)
+                    backend.return_value.prepare.assert_called_once_with(parts)
+                else:
+                    self.assertIsNone(load_pool)
+                self.assertIsNotNone(attention)
+                layer = Mock()
+                layer.run.return_value = (index, {})
+                layer.weight_load = layer.session_create = {"wall_s": 1, "cpu_s": 1}
+                layers.append(layer)
+                return layer
+
+            with (patch.object(sys, "argv", argv), patch.object(worker, "DIT_LAYERS", 3),
+                  patch.dict(sys.modules, {"parallel_dit": SimpleNamespace(ParallelNpu=backend)}),
+                  patch.object(worker, "Npu") as standard, patch.object(worker, "Outer", return_value=outer),
+                  patch.object(worker, "LayerBuffers"), patch.object(worker, "wait_for"),
+                  patch.object(worker, "finish_npu") as finish, patch.object(worker, "read_ahead", return_value=0) as read,
+                  patch.object(worker, "Layer", side_effect=make_layer), patch.object(torch, "set_num_threads"),
+                  patch.object(torch, "set_num_interop_threads"),
+                  patch.object(worker.psutil, "virtual_memory", return_value=SimpleNamespace(available=available))):
+                worker.main()
+            finish.assert_called_once_with()
+            self.assertEqual(standard.call_count, int(not parallel))
+            self.assertEqual(backend.call_count, int(parallel))
+            self.assertEqual(len(layers), 9 - hits)
+            self.assertEqual(read.call_count, 8 - hits)
+            for layer in layers:
+                layer.close.assert_called_once_with()
+            result = worker.read_json(self.root / "result.json")
+            self.assertEqual(result["parallel_load"], parallel)
+            self.assertEqual(result["projection_start_gap_s"], .003 if parallel else 0.0)
+            rows = result["layers"]
+            self.assertEqual([r["layer"] for r in rows], [0, 1, 2] * 3)
+            self.assertEqual(sum(r["reused"] for r in rows), hits)
+            self.assertEqual(sum(r["session_create"]["wall_s"] for r in rows), 9 - hits)
+            self.assertFalse(any(r["retained"] for r in rows[-3:]))
+
     def test_fast_matrix_and_padding(self):
         # K split must keep fp32 precision, including the second addition.
         a = np.full((1, 256, 4), 0x3F80, np.uint16)
@@ -174,6 +374,21 @@ class TestGeneration(unittest.TestCase):
         matrix.outputs = [(0, a[:, :, :2], None), (2, b, None)]
         matrix.into_tensor(torch.ones(1, 3), output[:1])
         self.assertEqual(output[0].tolist(), [1, 1, 1 / 256, 1 / 256])
+
+    def test_fast_split_distinct_rows_and_padded_channels(self):
+        # Cross two 32-row blocks and finish with a single row. The NPU
+        # produces more channels than the projection actually needs.
+        gen = torch.Generator().manual_seed(19)
+        parts = [torch.randn(1, 256, 8, generator=gen).bfloat16() for _ in range(2)]
+        matrix = Matrix.__new__(Matrix)
+        matrix.input_width, matrix.output_width = 3, 5
+        matrix.input_bf = torch.zeros((1, 256, 5), dtype=torch.bfloat16)
+        matrix.outputs = [(0, p.view(torch.uint16).numpy(), None) for p in parts]
+        matrix.binding, matrix.session = Mock(), Mock()
+        actual = torch.empty(65, 5)
+        matrix.into_tensor(torch.ones(65, 3), actual)
+        expected = parts[0][0, :65, :5].float() + parts[1][0, :65, :5].float()
+        self.assertTrue(torch.equal(actual, expected))
 
 
 if __name__ == "__main__":

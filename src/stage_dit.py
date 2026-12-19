@@ -17,6 +17,9 @@ def main():
     parser.add_argument("--restart", required=True, choices=("1", "3", "off"))
     parser.add_argument("--threads", required=True, type=int)
     parser.add_argument("--fast", action="store_true")
+    parser.add_argument("--parallel-load", action="store_true")
+    parser.add_argument("--shared-attention", action="store_true")
+    parser.add_argument("--resident-layers", type=int, choices=range(5), default=0)
     args = parser.parse_args()
     config = load_config(args.config)
     out = args.item.parent
@@ -35,9 +38,13 @@ def main():
         command = [str(python), "-B", "-u", str(ROOT / "src" / "stage_dit_worker.py"),
                    "--config", str(args.config), "--item", str(args.item), "--out", str(folder),
                    "--first-step", str(first), "--end-step", str(min(first + size, STEPS)),
-                   "--threads", str(args.threads)]
+                   "--threads", str(args.threads), "--resident-layers", str(args.resident_layers)]
+        if args.shared_attention:
+            command.append("--shared-attention")
         if args.fast:
             command.append("--fast")
+        if args.parallel_load:
+            command.append("--parallel-load")
         if index:
             command += ["--previous", str(workers[index - 1][1])]
         with (folder / "process.log").open("wb") as log:

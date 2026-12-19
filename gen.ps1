@@ -13,7 +13,10 @@ param(
     [switch]$Quality2K,
     [string]$TextCache,
     [string]$InitImage,
-    [double]$Strength = 0.75
+    [double]$Strength = 0.75,
+    [switch]$SharedAttention,
+    [ValidateRange(0,4)][int]$ResidentLayers = 0,
+    [switch]$ParallelLoad
 )
 $ErrorActionPreference = 'Stop'
 foreach ($option in 'InitImage', 'TextCache') {
@@ -42,6 +45,9 @@ if ($PSBoundParameters.ContainsKey('Strength')) {
     $options += @('--strength', $Strength.ToString([Globalization.CultureInfo]::InvariantCulture))
 }
 if ($Fast) { $options += '--fast' }
+if ($ParallelLoad) { $options += '--parallel-load' }
+if ($SharedAttention) { $options += '--shared-attention' }
+if ($ResidentLayers) { $options += @('--resident-layers', $ResidentLayers) }
 if ($Quality2K) { $options += '--quality-2k' }
 if ($TextCache) { $options += @('--text-cache', $TextCache) }
 & $python -B -u (Join-Path $PSScriptRoot 'src\generate.py') @options

@@ -7,7 +7,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from common import DEFAULT_CONFIG, LARGE_IMAGE_ROWS, SHARED_ATTENTION, load_config
+from common import (DEFAULT_CONFIG, IMAGE_ROWS, LARGE_IMAGE_ROWS, MIN_IMAGE_ROWS,
+                    SHARED_ATTENTION, SHARED_ATTENTION_1K, load_config)
 from dit_layer import LayerBuffers
 from large_attention import prepare_attention
 from model import HEAD_DIM, HEADS, ROPE_ORDER, TEXT_LIMIT
@@ -56,11 +57,12 @@ def check(session, image_rows, text_rows, fp32_limit):
     weights = {f"attn.{name}_norm.weight": torch.rand(HEAD_DIM) * 0.5 + 0.75 for name in ("q", "k")}
     qkv = torch.randn((rows, HEADS, 3, HEAD_DIM))
     queries = sorted({0, text_rows - 1, text_rows, 255, 256, rows // 2, rows - 1} |
-                     {i for i in (4095, 4096) if i < rows})
+                     {i for i in (1023, 1024, 4095, 4096) if i < rows})
     heads = [0, 23, 24, 47, 48, 55]
     expected, rotated = reference(qkv, geometry, weights, queries, heads)
     direct = direct_attention(session, rotated, queries)
-    result = LayerBuffers(geometry, large=True).attention(session, qkv.view(rows, -1), {}, weights)
+    buffers = LayerBuffers(geometry, large=image_rows > IMAGE_ROWS, shared_attention=True)
+    result = buffers.attention(session, qkv.view(rows, -1), {}, weights)
     actual = result.view(rows, HEADS, HEAD_DIM)[queries][:, heads]
     error = (expected - actual).norm() / expected.norm()
     baseline = (expected - direct).norm() / expected.norm()
@@ -76,16 +78,20 @@ def check(session, image_rows, text_rows, fp32_limit):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=DEFAULT_CONFIG, type=Path)
+    parser.add_argument("--frame", choices=("1k", "2k"), default="2k")
     parser.add_argument("--max-fp32-l2", type=float, help="Also bound absolute relative L2 against fp32")
     args = parser.parse_args()
     config = load_config(args.config)
     torch.set_num_threads(2)
     torch.manual_seed(7)
     with NpuLease(), torch.inference_mode():
-        prepare_attention(config, args.config.resolve())
+        large = args.frame == "2k"
+        prepare_attention(config, args.config.resolve(), large=large)
         npu = Npu(config)
-        session = npu.session(SHARED_ATTENTION / "replaced.onnx", "attention")
-        cases = [(1056, 31), (LARGE_IMAGE_ROWS, 31), (LARGE_IMAGE_ROWS, TEXT_LIMIT)]
+        target = SHARED_ATTENTION if large else SHARED_ATTENTION_1K
+        session = npu.session(target / "replaced.onnx", "attention")
+        cases = ([(1056, 31), (LARGE_IMAGE_ROWS, 31), (LARGE_IMAGE_ROWS, TEXT_LIMIT)] if large else
+                 [(MIN_IMAGE_ROWS, 31), (IMAGE_ROWS, 31), (IMAGE_ROWS, TEXT_LIMIT)])
         checks = [check(session, patches, tokens, args.max_fp32_l2) for patches, tokens in cases]
         finish_npu(0 if all(checks) else 1)
 

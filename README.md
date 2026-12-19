@@ -15,7 +15,7 @@ The AI-generated samples show `cafe-board`, `neon-open`, `station-board` and `bi
 | Stage | Runs on | Precision and shape |
 |---|---|---|
 | Qwen3-VL-32B text encoder and token refiner | CPU | The first 50 text layers stream bf16 weights and compute in fp32. Up to 256 tokenizer tokens |
-| Diffusion transformer | NPU and CPU | 50 layers × six steps. Four int4/bf16 projections and DynamicDispatch attention on the NPU. The CPU handles modulation, activation, residuals, the schedule and normalization, including Q/K normalization on larger canvases |
+| Diffusion transformer | NPU and CPU | 50 layers × six steps. Four int4/bf16 projections and DynamicDispatch attention on the NPU. The CPU handles modulation, activation, residuals, the schedule and normalization, including Q/K normalization with shared attention |
 | Optional source image | CPU | The original fp32 VAE encoder maps the image to a normalized latent |
 | ViT decoder | NPU and CPU | 24 layers on overlapping 256×256 tiles, 25 at 1024×1024 and 121 at 2048×2048. The four int4/bf16 projections run on the NPU and attention runs on the CPU. `-Vae cpu` uses the Diffusers fp32 decoder |
 
@@ -93,7 +93,10 @@ The image is written to `<Out>\<id>_s<seed>.png`. Final decoder latents and text
 
 | Option | Values |
 |---|---|
-| `-Fast` | Use direct bf16 buffers, skip empty projection tiles, read the next layer ahead and skip unused video frames when encoding a still image. Off by default |
+| `-Fast` | Use direct bf16 buffers, [pack attention inputs in blocks](docs/how-it-works.md#fast-mode), skip empty projection tiles, read ahead and skip unused video frames when encoding a still image. Off by default |
+| `-ParallelLoad` | With `-Fast`, create and release each layer's four projection sessions in parallel. Experimental, off by default. Requires the 64-bit ONNX Runtime 1.27.0 DLL from Ryzen AI Software 1.8.0. [How it works](docs/how-it-works.md#parallel-session-loading) |
+| `-SharedAttention` | Use one attention graph per worker for canvases up to 1,048,576 pixels. This changes Q/K rounding and can change the image at the same seed. Larger canvases already share a graph |
+| `-ResidentLayers` | Keep up to 0–4 transformer layers loaded between steps in each worker, subject to available RAM. Default 0. Has no effect with `-DitRestart 1` |
 | `-Quality2K` | Generate at about 4 MP and downsample to the requested PNG size |
 | `-TextCache` | Directory for reusable prompt embeddings. Off by default |
 | `-InitImage` | One input image for all items in this invocation |
@@ -143,6 +146,8 @@ pwsh -NoProfile -File .\gen.ps1 -Items .\examples\one.json -Out .\outputs\small 
 [MiniMax's server](https://github.com/MiniMax-AI/MiniMax-H3-Image#request-parameters) uses a minimum generation area of 4,194,304 pixels by default. The local `-Quality2K` option follows that approach within the NPU's 4,096 image tokens. It rounds the canvas to multiples of 32 and uses Lanczos to return to the requested dimensions. For example, 1344×768 uses a 2720×1536 canvas. The saved latent keeps the larger dimensions. A direct 1024×1024 run keeps the original 1,024 image tokens.
 
 The first canvas above 1,048,576 pixels compiles one shared attention graph locally with Ryzen AI Software 1.8.0. It reuses the installed parts. [Sampled attention comparisons](docs/how-it-works.md#checking-the-shared-graph) include the measured difference from fp32. Allow 500 MB above any configured free-disk floor during compilation. To rebuild it, remove `cache\attention-4352-v1` while the generator is idle.
+
+For smaller canvases, try `-Fast -SharedAttention` with the [first image](#first-image) command. The first use compiles a separate 47 MB graph in `cache\attention-1280-v1`. Both graphs use the existing model files. [Session reuse](docs/how-it-works.md#session-lifetime-and-processor-affinity) also works independently of the attention option.
 
 `-TextCache` saves one file per prompt and encoder configuration. A hit skips the 50 text layers, even if the seed or image size changes. The token refiner still runs. Keep the directory private and clear it if you replace local weights in place.
 
@@ -196,6 +201,26 @@ Choose an output path different from the source. At 1.0 the run starts from pure
 
 ## Measured
 
+### Parallel session loading
+
+With a cached prompt, `-Fast -SharedAttention -ParallelLoad` generated a 1024×1024 image in **199.5 seconds** on a Ryzen AI 7 PRO 350 in both runs. Serial loading took 243.2 seconds. The parallel loader starts the four projection sessions 3 ms apart. Starting them all at once saved setup time but slowed down the subsequent matrix calls.
+
+| Loading method, in test order | Session creation and release | DiT inference | DiT total | End to end |
+|---|---:|---:|---:|---:|
+| Simultaneous starts (prototype) | 31.7 s | 164.9 s | 202.5 s | 235.9 s |
+| Serial | 61.4 s | 143.2 s | 210.2 s | 243.2 s |
+| Simultaneous starts (prototype) | 31.8 s | 164.4 s | 201.5 s | 234.1 s |
+| `-ParallelLoad` | 29.0 s | 134.6 s | 168.0 s | 199.5 s |
+| `-ParallelLoad` | 29.6 s | 134.4 s | 168.5 s | 199.5 s |
+
+All five runs used Ryzen AI Software 1.8.0, `examples/one.json` (31 tokens, seed 1234), six steps, `-Fast -SharedAttention`, the NPU decoder and the default worker restart after three steps. The graph was already compiled. End-to-end time runs from the start of the item through PNG output. The text embeddings, final latents and PNGs matched byte for byte across all five runs. The 18% reduction compares two parallel runs with one serial run on this input. See [per-call timings and limitations](docs/how-it-works.md#why-stagger-the-four-starts).
+
+The first invocation fills the text cache and compiles the 1,280-row attention graph if needed. For a cache hit, repeat with the same prompt and a fresh `-Out` directory. Omit `-ParallelLoad` for the serial comparison.
+
+```powershell
+pwsh -NoProfile -File .\gen.ps1 -Items .\examples\one.json -Out .\outputs\parallel -Fast -SharedAttention -ParallelLoad -TextCache .\cache\text
+```
+
 ### Fast mode and 2K generation
 
 Ryzen AI 7 PRO 350, 32 GB, NPU driver 32.0.20102.4480, Default power mode, Ryzen AI Software 1.8.0. One run per row with `cafe-board`, seed 1234, 31 tokens, six steps and the NPU decoder. The 1024 pair ran fast first. The 768 pair ran default first. Both runs within each pair used the same text cache setting. Startup time varied.
@@ -208,7 +233,7 @@ Ryzen AI 7 PRO 350, 32 GB, NPU driver 32.0.20102.4480, Default power mode, Ryzen
 | 768×768 | Fast | Hit | 18.9 s | 222.0 s | 11.9 s | 257.0 s |
 | 2048×2048 | Fast | Hit | 11.0 s | 540.2 s | 73.2 s | 629.0 s |
 
-End-to-end time covers text processing through PNG output, including process startup and handoff. Decoder inference excludes session setup and release. The 2K graph had already been compiled. A text cache hit skips the 50 text layers, so the 2K time represents a repeated prompt.
+End-to-end time covers text processing through PNG output, including process startup and handoff. Decoder inference excludes session setup and release. The 2K graph had already been compiled. A text cache hit skips the 50 text layers, so the 2K time represents a repeated prompt. These runs predate the [CPU changes and shared attention tests](docs/how-it-works.md#cpu-changes-in-the-first-transformer-layer).
 
 - At 1024×1024, fast mode reduced end-to-end time by 9.5%. DiT session creation went from 100.1 to 74.8 s and DiT inference from 181.2 to 160.8 s. Each projection still needed five tiles.
 - At 768×768, fast mode reduced end-to-end time by 19.5%. It used three of the five projection tiles. [How it works](docs/how-it-works.md#fast-mode) explains the difference.

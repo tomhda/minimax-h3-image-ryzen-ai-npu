@@ -177,7 +177,10 @@ def generate_item(item, work, config, args):
             if ready in finished and "dit" not in children:
                 # Release the CPU weights before importing the NPU workers.
                 spawn("dit", text_python, "stage_dit.py", "--item", item_file, "--restart", args.dit_restart,
-                      "--threads", args.dit_threads, *(["--fast"] if args.fast else []))
+                      "--threads", args.dit_threads, "--resident-layers", args.resident_layers,
+                      *(["--fast"] if args.fast else []),
+                      *(["--parallel-load"] if args.parallel_load else []),
+                      *(["--shared-attention"] if args.shared_attention else []))
             if "vae" not in children and ((work / "vae.preload").exists() or "dit" in finished):
                 spawn("vae", config["npu_python"] if args.vae == "npu" else text_python,
                       "stage_vae.py", "--out", work, "--kind", args.vae, "--threads", args.vae_threads,
@@ -221,11 +224,16 @@ def main():
     parser.add_argument("--dit-threads", type=int, default=2)
     parser.add_argument("--vae-threads", type=int, default=2)
     parser.add_argument("--fast", action="store_true")
+    parser.add_argument("--parallel-load", action="store_true")
+    parser.add_argument("--shared-attention", action="store_true")
+    parser.add_argument("--resident-layers", type=int, choices=range(5), default=0)
     parser.add_argument("--quality-2k", action="store_true")
     parser.add_argument("--text-cache", type=Path)
     parser.add_argument("--init-image", type=Path)
     parser.add_argument("--strength", type=float)
     args = parser.parse_args()
+    if args.parallel_load and not args.fast:
+        parser.error("-ParallelLoad requires -Fast")
     if args.text_cache:
         args.text_cache = args.text_cache.resolve()
     args.config = args.config.resolve()
@@ -259,6 +267,8 @@ def main():
     stages = ("text", "encode", "dit", "vae") if args.init_image else ("text", "dit", "vae")
     stage_logs = {stage: [] for stage in stages}
     summary = {"affinity": set_affinity(args.affinity), "vae": args.vae, "dit_restart": args.dit_restart,
+               "shared_attention_1k": args.shared_attention, "resident_layers": args.resident_layers,
+               "parallel_load": args.parallel_load,
                "fast": args.fast, "quality_2k": args.quality_2k, "items": records}
     try:
         for folder in ("latents", "text"):
@@ -267,6 +277,8 @@ def main():
             summary["keep_awake"] = awake
             if any(item["image_rows"] > IMAGE_ROWS for item in items):
                 prepare_attention(config, args.config)
+            if args.shared_attention and any(item["image_rows"] <= IMAGE_ROWS for item in items):
+                prepare_attention(config, args.config, large=False)
             for item in items:
                 work = Path(tempfile.mkdtemp(prefix="run-", dir=args.out))
                 record = generate_item(item, work, config, args)
