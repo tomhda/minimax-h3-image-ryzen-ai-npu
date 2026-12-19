@@ -221,6 +221,21 @@ The first invocation fills the text cache and compiles the 1,280-row attention g
 pwsh -NoProfile -File .\gen.ps1 -Items .\examples\one.json -Out .\outputs\parallel -Fast -SharedAttention -ParallelLoad -TextCache .\cache\text
 ```
 
+### Parallel session loading at 2048×2048
+
+On the same Ryzen AI 7 PRO 350, native 2048×2048 generation took **8 min 35 s** with `-Fast -ParallelLoad`. The serial run took 9 min 11 s. Both used `examples/cafe-2k.json`, seed 1234, a cached 31-token prompt, six steps and the NPU decoder. The 4,352-row attention graph was already compiled and is shared automatically at this size.
+
+| Loading method | Session creation and release | DiT inference | DiT total | End to end |
+|---|---:|---:|---:|---:|
+| Parallel, 3 ms gap | 30.4 s | 386.5 s | 422.2 s | 514.7 s |
+| Serial | 63.3 s | 388.5 s | 457.6 s | 551.2 s |
+
+The parallel run came first. With one run each, the observed difference was 36.5 s (6.6%). Both generated the requested café sign, but the background differed at the same seed. See the [2K output checks and step timings](docs/how-it-works.md#native-2k-comparison).
+
+```powershell
+pwsh -NoProfile -File .\gen.ps1 -Items .\examples\cafe-2k.json -Out .\outputs\parallel-2k -Fast -ParallelLoad -TextCache .\cache\text
+```
+
 ### Fast mode and 2K generation
 
 Ryzen AI 7 PRO 350, 32 GB, NPU driver 32.0.20102.4480, Default power mode, Ryzen AI Software 1.8.0. One run per row with `cafe-board`, seed 1234, 31 tokens, six steps and the NPU decoder. The 1024 pair ran fast first. The 768 pair ran default first. Both runs within each pair used the same text cache setting. Startup time varied.

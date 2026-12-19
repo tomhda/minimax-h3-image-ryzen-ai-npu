@@ -104,6 +104,16 @@ To isolate the later calls, we used `segments[].layers[].calls` in `dit_log.json
 
 The [per-layer measurements](measurements/parallel-load.csv) include all five calls for each projection, numbered from 1. Steps and layer indices start at 0. The creation and release columns cover each layer's four sessions. The [end-to-end measurements](../README.md#parallel-session-loading) also include worker initialization and the shared attention graph. All five runs produced identical three-step checkpoints and final PNGs. The reason for the slower calls with simultaneous starts is unknown. The 3 ms setting has only been measured on this machine.
 
+#### Native 2K comparison
+
+At 2048×2048, each projection takes 17 calls for 4,096 image tokens and 31 text tokens. A six-step run includes 19,200 calls after the first tile of each projection. Their 95th percentile was 14.50 ms with staggered loading and 16.64 ms with serial loading. The two runs used the same shared attention graph, the same text cache and no resident layers. Session creation and release accounted for 32.9 s of the 36.5 s difference in end-to-end time.
+
+The text embeddings matched exactly. The checkpoint after three steps differed by 0.049 relative L2, and the final decoder input differed by 0.257 relative L2, using the serial run as the reference. The PNGs had a PSNR of 20.21 dB. Both showed “COFFEE 450円”, with differences in the people and objects behind the sign. These values describe differences between outputs. They do not measure image quality.
+
+In a separate replay of the first six layers of the first step, we ran the previous and current CPU code on the same NPU sessions. We then replayed those layers with parallel loading in a separate process. All 36 comparisons per pair matched byte for byte across the four projections, attention and final layer outputs. The replay covers only six of the 300 layer calls. The cause of the full-run difference is unknown.
+
+The [step timings](measurements/parallel-load-2k.csv) include the earlier 629.0 s run for context. It predates the CPU changes and was measured on a different day. Only the two current runs isolate the loading option. The CSV lists worker setup separately from layer creation. Step wall times exclude worker setup. Projection timings include conversion, and the later-call percentile in each row covers that step's 3,200 calls.
+
 ### Shared attention for larger images
 
 Above 1,024 image tokens, the host applies each layer's Q/K RMS normalization in fp32 with the weights in `small.npz`. The rotary embedding, attention and padding correction can then use one 4,352-row graph shared by every layer in a worker. The 4,096 image positions leave room for the full 256-token text input. One session stays open until the worker exits.
